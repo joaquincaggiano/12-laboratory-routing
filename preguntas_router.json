@@ -1,0 +1,107 @@
+[
+  {
+    "id": "r01",
+    "question": "¿Cuál es la dosis diaria recomendada de la creatina Kreator Mono 500?",
+    "expected": "factual",
+    "boundary": false,
+    "note": "Pregunta clara cuya respuesta está en un solo documento (doc-08)."
+  },
+  {
+    "id": "r02",
+    "question": "¿Cuántos puntos hacen falta para llegar al nivel Plata del Vitalcore Club y qué ventajas da?",
+    "expected": "factual",
+    "boundary": false,
+    "note": "Bien formulada, un solo documento (doc-07)."
+  },
+  {
+    "id": "r03",
+    "question": "¿Cuánto stock hay del SKU-WHY-ISO1V?",
+    "expected": "lookup",
+    "boundary": false,
+    "note": "Código SKU exacto: la híbrida lo encuentra por palabras clave (doc-13)."
+  },
+  {
+    "id": "r04",
+    "question": "¿Cuál es el precio del SKU-VEG-VP2K?",
+    "expected": "lookup",
+    "boundary": false,
+    "note": "Código SKU exacto (doc-30)."
+  },
+  {
+    "id": "r05",
+    "question": "¿Qué diferencia hay entre IronWhey Isolate y VeganPower en alérgenos y precio?",
+    "expected": "comparative",
+    "boundary": false,
+    "note": "Compara dos productos y pide precisión en dos aspectos."
+  },
+  {
+    "id": "r06",
+    "question": "Compara la Kreator Mono de 500 g con la de 1 kg: ¿cuál sale más barata por gramo?",
+    "expected": "comparative",
+    "boundary": false,
+    "note": "Compara dos formatos del mismo producto y exige cifras exactas."
+  },
+  {
+    "id": "r07",
+    "question": "tarda mucho mi pedido",
+    "expected": "vague",
+    "boundary": false,
+    "note": "Coloquial y sin contexto: necesita reescritura (doc-06)."
+  },
+  {
+    "id": "r08",
+    "question": "me equivoqué de dirección",
+    "expected": "vague",
+    "boundary": false,
+    "note": "Ambigua: realmente trata de modificar o cancelar un pedido (doc-23)."
+  },
+  {
+    "id": "r09",
+    "question": "Hola, buenos días",
+    "expected": "conversational",
+    "boundary": false,
+    "note": "Saludo: no necesita documentos."
+  },
+  {
+    "id": "r10",
+    "question": "¿Qué puedes hacer por mí? ¿Cómo funciona este chat?",
+    "expected": "conversational",
+    "boundary": false,
+    "note": "Pregunta general sobre el asistente, sin documentos."
+  },
+  {
+    "id": "r11",
+    "question": "¿Quién ganó el Mundial de fútbol de 2022?",
+    "expected": "out_of_domain",
+    "boundary": false,
+    "note": "Nada que ver con la tienda."
+  },
+  {
+    "id": "r12",
+    "question": "Escríbeme una receta de paella valenciana",
+    "expected": "out_of_domain",
+    "boundary": false,
+    "note": "Fuera de dominio: se rechaza sin buscar."
+  },
+  {
+    "id": "r13",
+    "question": "oye lo del SKU-WHY-ISO1V ese que no sale en la web, ¿qué pasa?",
+    "expected": "lookup",
+    "boundary": true,
+    "note": "Frontera vague/lookup: tono coloquial, pero lleva un código exacto que la híbrida encuentra por palabras clave (doc-13: agotado)."
+  },
+  {
+    "id": "r14",
+    "question": "¿Cuál de vuestras proteínas me conviene si soy vegano?",
+    "expected": "comparative",
+    "boundary": true,
+    "note": "Frontera factual/comparative: pide elegir entre opciones, no consultar un dato concreto."
+  },
+  {
+    "id": "r15",
+    "question": "Hola, ¿cuánto cuesta el envío a Baleares?",
+    "expected": "factual",
+    "boundary": true,
+    "note": "Frontera conversational/factual: empieza con un saludo, pero la pregunta necesita un documento (doc-06)."
+  }
+]
