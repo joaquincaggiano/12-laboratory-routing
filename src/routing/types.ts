@@ -16,6 +16,9 @@ export function isRoute(value: unknown): value is Route {
   return (ROUTES as readonly string[]).includes(value as string);
 }
 
+/** Cómo se responde: con el contexto recuperado, charlando sin documentos, o con un rechazo fijo. */
+export type AnswerMode = "grounded" | "chat" | "refuse";
+
 /** Receta declarativa de una ruta: el pipeline lee de aquí, no de if por nombre. */
 export type StrategyConfig = {
   /** false → no se llama a la base de datos ni a los embeddings. */
@@ -30,6 +33,8 @@ export type StrategyConfig = {
   candidates: number;
   /** Cuántos documentos llegan al generador. */
   topN: number;
+  /** Cómo genera el pipeline la respuesta final. */
+  answer: AnswerMode;
 };
 
 /** Tokens gastados por los pasos de la ruta (clasificador y generación los mide el pipeline). */

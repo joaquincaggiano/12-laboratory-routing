@@ -18,6 +18,7 @@ export const STRATEGIES: Record<Route, StrategyConfig> = {
     rerank: false,
     candidates: 3,
     topN: 3,
+    answer: "grounded",
   },
   lookup: {
     search: true,
@@ -26,6 +27,7 @@ export const STRATEGIES: Record<Route, StrategyConfig> = {
     rerank: false,
     candidates: 3,
     topN: 3,
+    answer: "grounded",
   },
   comparative: {
     search: true,
@@ -34,6 +36,7 @@ export const STRATEGIES: Record<Route, StrategyConfig> = {
     rerank: true,
     candidates: 20,
     topN: 3,
+    answer: "grounded",
   },
   vague: {
     search: true,
@@ -42,9 +45,10 @@ export const STRATEGIES: Record<Route, StrategyConfig> = {
     rerank: false,
     candidates: 3,
     topN: 3,
+    answer: "grounded",
   },
-  conversational: { ...NO_SEARCH },
-  out_of_domain: { ...NO_SEARCH },
+  conversational: { ...NO_SEARCH, answer: "chat" },
+  out_of_domain: { ...NO_SEARCH, answer: "refuse" },
 };
 
 const REGISTRY = Object.fromEntries(

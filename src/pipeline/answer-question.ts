@@ -1,53 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { llm } from "../llm/llm.js";
-import { denseSearch, pool } from "../search/dense.js";
-import { expandQuery } from "../search/expand-query.js";
-import { hybridSearch } from "../search/hybrid.js";
-import { judgeRewrite } from "../search/judge-rewrite.js";
-import { rewriteQuery } from "../search/rewrite-query.js";
-import { fuse } from "../search/rrf.js";
-import { phase, withTrace } from "../tracing/tracer.js";
+import { pool } from "../search/dense.js";
+import { classifyQuery } from "../routing/classify-query.js";
+import { strategyFor } from "../routing/strategies.js";
+import { AnswerMode, Route } from "../routing/types.js";
+import { currentTokens, phase, record, withTrace } from "../tracing/tracer.js";
 import { Hit } from "../types/common.types.js";
 
-export type Mode = "dense" | "rewrite" | "multiquery" | "hybrid";
+const STORE_PROMPT =
+  "You are the customer assistant of Vitalcore, an online sports nutrition store.";
 
-const TOP_K = 3;
-const K_PER_QUERY = 5;
-const VARIANTS = 3;
-
-async function retrieve(question: string, mode: Mode): Promise<Hit[]> {
-  switch (mode) {
-    case "dense":
-      return denseSearch(question, TOP_K);
-
-    case "rewrite": {
-      const hits = await denseSearch(question, TOP_K);
-      const verdict = await judgeRewrite(question, hits);
-      if (!verdict.rewrite) return hits;
-      return denseSearch(await rewriteQuery(question), TOP_K);
-    }
-
-    case "multiquery": {
-      const variants = await expandQuery(question, VARIANTS);
-      const queries = [question, ...variants];
-      const lists = await Promise.all(
-        queries.map((q) => denseSearch(q, K_PER_QUERY)),
-      );
-      return fuse(lists);
-    }
-
-    case "hybrid":
-      return hybridSearch(question, TOP_K);
-  }
-}
+const REFUSAL =
+  "Lo siento, solo puedo ayudarte con temas de la tienda Vitalcore: productos, pedidos, envíos, devoluciones y pagos. ¿Te puedo ayudar con algo de eso?";
 
 function formatContext(hits: Hit[]): string {
   return hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.text}`).join("\n\n");
 }
 
-async function generate(question: string, hits: Hit[]): Promise<string> {
+/** Respuesta con el contexto recuperado: solo puede usar esos documentos. */
+async function grounded(question: string, hits: Hit[]): Promise<string> {
   const system = [
-    "You answer customer questions for an online sports nutrition store.",
+    STORE_PROMPT,
     "Use ONLY the context provided. Do not use outside knowledge.",
     "If the context does not contain the answer, say you do not have that information.",
     "Answer in the customer's language, concisely.",
@@ -57,7 +30,29 @@ async function generate(question: string, hits: Hit[]): Promise<string> {
   return text.trim();
 }
 
-/** Fase "documentos indexados": cuántos chunks hay en el índice al ejecutar. */
+/** Respuesta directa, sin documentos: saludos y preguntas generales sobre el asistente. */
+async function chat(question: string): Promise<string> {
+  const system = [
+    STORE_PROMPT,
+    "Reply briefly and kindly to greetings and general questions about what you can do (products, orders, shipping, returns, payments, loyalty club).",
+    "You have no documents in this turn: do not state prices, stock, policies or any store data.",
+    "Answer in the customer's language.",
+  ].join(" ");
+  const { text } = await llm(system, question, { name: "generate" });
+  return text.trim();
+}
+
+/** Cómo se genera la respuesta según el modo de la ruta: el pipeline no mira nombres de ruta. */
+const ANSWERERS: Record<
+  AnswerMode,
+  (q: string, hits: Hit[]) => Promise<string>
+> = {
+  grounded,
+  chat: (q) => chat(q),
+  refuse: async () => REFUSAL, // sin llamada al modelo
+};
+
+/** Fase "documentos indexados": cuántos chunks hay en el índice. Solo se ejecuta si la ruta busca. */
 function countIndexed(): Promise<number> {
   return phase(
     "indexed documents",
@@ -70,43 +65,88 @@ function countIndexed(): Promise<number> {
   );
 }
 
+export type StepTokens = {
+  classifier: number;
+  rewrite: number;
+  rerank: number;
+  generation: number;
+  total: number;
+};
+
 export type Answer = {
   answer: string;
-  hits: Hit[];
-  /** Tokens totales de la ejecución (juez, reescritura/variantes, embeddings y generación). */
-  tokens: number;
+  route: Route;
+  reason: string;
+  /** true si el clasificador falló y se usó la ruta de reserva. */
+  fallback: boolean;
+  /** Ids de los documentos usados como contexto (vacío si la ruta no busca). */
+  ids: string[];
+  tokens: StepTokens;
   latencyMs: number;
   sessionId: string;
   traceId: string;
 };
 
 /**
- * Busca con el modo elegido, se queda con el top-3 y responde solo con ese contexto.
+ * Clasifica la pregunta, ejecuta la estrategia de su ruta y responde.
  * Cada ejecución abre una traza en Langfuse con su session_id (por defecto, uno nuevo).
  */
 export async function answerQuestion(
   question: string,
-  mode: Mode,
   sessionId: string = randomUUID(),
 ): Promise<Answer> {
   const startMs = Date.now();
-  const { result, tokens, traceId } = await withTrace(
+  const {
+    result,
+    tokens: total,
+    traceId,
+  } = await withTrace(
     {
-      name: `answer:${mode}`,
+      name: "answer",
       sessionId,
-      input: { question, mode },
-      summarize: (r) => ({ answer: r.answer, hits: r.hits.map((h) => h.id) }),
+      input: { question },
+      summarize: (r) => ({ route: r.route, ids: r.ids, answer: r.answer }),
     },
     async () => {
-      await countIndexed();
-      const hits = (await retrieve(question, mode)).slice(0, TOP_K);
-      const answer = await generate(question, hits);
-      return { answer, hits };
+      const classification = await classifyQuery(question);
+      const strategy = strategyFor(classification.strategy);
+
+      // Deja en la traza qué ruta se eligió y si busca: con search=false no habrá
+      // ninguna fase de base de datos ni de embeddings después de este span.
+      record({
+        name: "route",
+        input: { question },
+        output: {
+          route: classification.strategy,
+          reason: classification.reason,
+          fallback: classification.fallback,
+          search: strategy.config.search,
+        },
+        startMs: Date.now(),
+      });
+
+      if (strategy.config.search) await countIndexed();
+      const { hits, tokens: steps } = await strategy.run(question);
+
+      const beforeGeneration = currentTokens();
+      const answer = await ANSWERERS[strategy.config.answer](question, hits);
+      const generation = currentTokens() - beforeGeneration;
+
+      return {
+        answer,
+        route: classification.strategy,
+        reason: classification.reason,
+        fallback: classification.fallback,
+        ids: hits.map((h) => h.id),
+        steps: { classifier: classification.tokens, ...steps, generation },
+      };
     },
   );
+
+  const { steps, ...rest } = result;
   return {
-    ...result,
-    tokens,
+    ...rest,
+    tokens: { ...steps, total },
     latencyMs: Date.now() - startMs,
     sessionId,
     traceId,
