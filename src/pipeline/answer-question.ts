@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { llm } from "../llm/llm.js";
 import { pool } from "../search/dense.js";
-import { classifyQuery } from "../routing/classify-query.js";
+import { Classification, classifyQuery } from "../routing/classify-query.js";
 import { strategyFor } from "../routing/strategies.js";
 import { AnswerMode, Route } from "../routing/types.js";
 import { currentTokens, phase, record, withTrace } from "../tracing/tracer.js";
@@ -90,10 +90,12 @@ export type Answer = {
 /**
  * Clasifica la pregunta, ejecuta la estrategia de su ruta y responde.
  * Cada ejecución abre una traza en Langfuse con su session_id (por defecto, uno nuevo).
+ * Con `forceRoute` se salta el clasificador y usa esa ruta (para medir el coste de no usar router).
  */
 export async function answerQuestion(
   question: string,
   sessionId: string = randomUUID(),
+  forceRoute?: Route,
 ): Promise<Answer> {
   const startMs = Date.now();
   const {
@@ -108,7 +110,14 @@ export async function answerQuestion(
       summarize: (r) => ({ route: r.route, ids: r.ids, answer: r.answer }),
     },
     async () => {
-      const classification = await classifyQuery(question);
+      const classification: Classification = forceRoute
+        ? {
+            strategy: forceRoute,
+            reason: "Forced route (no router).",
+            fallback: false,
+            tokens: 0,
+          }
+        : await classifyQuery(question);
       const strategy = strategyFor(classification.strategy);
 
       // Deja en la traza qué ruta se eligió y si busca: con search=false no habrá

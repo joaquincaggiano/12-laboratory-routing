@@ -1,120 +1,211 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { answerQuestion, Mode } from "../pipeline/answer-question.js";
+import { Answer, answerQuestion } from "../pipeline/answer-question.js";
+import { isRoute, ROUTES, Route } from "../routing/types.js";
 import { flushTraces } from "../tracing/tracer.js";
 
 type Pregunta = {
   id: string;
-  type: string;
   question: string;
-  expected: string[];
+  expected: Route;
+  boundary: boolean;
+  note: string;
 };
 
-type Row = {
-  id: string;
-  type: string;
-  question: string;
-  mode: Mode;
-  top3: string[];
-  hit: boolean;
-  tokens: number;
-  latencyMs: number;
-  error?: string;
-};
+type Row = { p: Pregunta; r?: Answer; error?: string };
 
-const MODES: Mode[] = ["dense", "rewrite", "multiquery", "hybrid"];
+/** La ruta más cara: es contra la que se compara "no usar router". */
+const MOST_EXPENSIVE: Route = "comparative";
 
 // --limit N: solo las N primeras preguntas, sin escribir archivos (para probar barato).
 const limitArg = process.argv.indexOf("--limit");
 const limit = limitArg >= 0 ? Number(process.argv[limitArg + 1]) : undefined;
 
 const preguntas: Pregunta[] = JSON.parse(
-  await readFile(new URL("../../preguntas.json", import.meta.url), "utf8"),
+  await readFile(
+    new URL("../../preguntas_router.json", import.meta.url),
+    "utf8",
+  ),
 );
+for (const p of preguntas) {
+  if (!isRoute(p.expected))
+    throw new Error(`${p.id}: ruta esperada inválida "${p.expected}"`);
+}
 const selected = limit ? preguntas.slice(0, limit) : preguntas;
 
 // Todas las ejecuciones comparten session_id: en Langfuse se ven juntas.
-const sessionId = `eval-${new Date().toISOString().slice(0, 19)}-${randomUUID().slice(0, 4)}`;
-console.log(`session_id: ${sessionId}`);
+const sessionId = `eval-router-${new Date().toISOString().slice(0, 19)}-${randomUUID().slice(0, 4)}`;
+console.log(`session_id: ${sessionId}\n`);
 
-const rows: Row[] = [];
-// En serie (no en paralelo): así las latencias son comparables entre modos.
-for (const p of selected) {
-  for (const mode of MODES) {
-    const base = { id: p.id, type: p.type, question: p.question, mode };
-    try {
-      const r = await answerQuestion(p.question, mode, sessionId);
-      const top3 = r.hits.map((h) => h.id);
-      rows.push({
-        ...base,
-        top3,
-        hit: top3.some((id) => p.expected.includes(id)),
-        tokens: r.tokens,
-        latencyMs: r.latencyMs,
-      });
-    } catch (error) {
-      rows.push({
-        ...base,
-        top3: [],
-        hit: false,
-        tokens: 0,
-        latencyMs: 0,
-        error: String(error),
-      });
-    }
-    const last = rows[rows.length - 1];
-    console.log(
-      `${p.id} ${mode.padEnd(10)} ${last.hit ? "✓" : "✗"} [${last.top3.join(", ")}] ${last.tokens} tok ${last.latencyMs} ms${last.error ? " ERROR " + last.error : ""}`,
-    );
+// En serie (no en paralelo): así las latencias son comparables.
+async function run(p: Pregunta, forceRoute?: Route): Promise<Row> {
+  try {
+    return { p, r: await answerQuestion(p.question, sessionId, forceRoute) };
+  } catch (error) {
+    return { p, error: String(error) };
   }
 }
 
-// ── Resumen por modo ──────────────────────────────────────────────────────────
-const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / (xs.length || 1);
-
-const summary = MODES.map((mode) => {
-  const r = rows.filter((x) => x.mode === mode);
-  return {
-    mode,
-    accuracy: (100 * r.filter((x) => x.hit).length) / (r.length || 1),
-    hits: r.filter((x) => x.hit).length,
-    n: r.length,
-    tokens: avg(r.map((x) => x.tokens)),
-    latencyMs: avg(r.map((x) => x.latencyMs)),
-  };
-});
-
-console.log("\nModo        Aciertos   Tokens (media)   Latencia (media)");
-for (const s of summary) {
+console.log("── Con router ──");
+const routed: Row[] = [];
+for (const p of selected) {
+  const row = await run(p);
+  routed.push(row);
+  const ok = row.r?.route === p.expected;
   console.log(
-    `${s.mode.padEnd(11)} ${s.accuracy.toFixed(0).padStart(3)}% (${s.hits}/${s.n})   ${s.tokens.toFixed(0).padStart(6)}   ${s.latencyMs.toFixed(0).padStart(8)} ms`,
+    `${p.id} ${ok ? "✓" : "✗"} esperada=${p.expected} elegida=${row.r?.route ?? "-"} ${row.r ? `${row.r.tokens.total} tok ${row.r.latencyMs} ms` : "ERROR " + row.error}`,
   );
 }
 
+console.log(`\n── Sin router (todas por ${MOST_EXPENSIVE}) ──`);
+const baseline: Row[] = [];
+for (const p of selected) {
+  const row = await run(p, MOST_EXPENSIVE);
+  baseline.push(row);
+  console.log(
+    `${p.id} ${row.r ? `${row.r.tokens.total} tok ${row.r.latencyMs} ms` : "ERROR " + row.error}`,
+  );
+}
+
+// ── Métricas ──────────────────────────────────────────────────────────────────
+const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / (xs.length || 1);
+const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+const done = routed.filter((x): x is Row & { r: Answer } => !!x.r);
+
+// 1. Acierto
+const correct = done.filter((x) => x.r.route === x.p.expected).length;
+const accuracy = (100 * correct) / (selected.length || 1);
+
+// 2. Matriz de confusión: filas = esperada, columnas = elegida.
+const matrix = Object.fromEntries(
+  ROUTES.map((e) => [e, Object.fromEntries(ROUTES.map((c) => [c, 0]))]),
+) as Record<Route, Record<Route, number>>;
+for (const x of done) matrix[x.p.expected][x.r.route]++;
+
+// 3. Coste por ruta elegida (re-ranking y demás pasos por separado).
+const perRoute = ROUTES.map((route) => {
+  const rs = done.filter((x) => x.r.route === route).map((x) => x.r);
+  return {
+    route,
+    n: rs.length,
+    classifier: avg(rs.map((r) => r.tokens.classifier)),
+    rewrite: avg(rs.map((r) => r.tokens.rewrite)),
+    rerank: avg(rs.map((r) => r.tokens.rerank)),
+    generation: avg(rs.map((r) => r.tokens.generation)),
+    total: avg(rs.map((r) => r.tokens.total)),
+    latencyMs: avg(rs.map((r) => r.latencyMs)),
+  };
+}).filter((x) => x.n > 0);
+
+// 4. Coste de no usar router.
+const baseDone = baseline.filter((x): x is Row & { r: Answer } => !!x.r);
+const cost = {
+  routedTokens: sum(done.map((x) => x.r.tokens.total)),
+  baseTokens: sum(baseDone.map((x) => x.r.tokens.total)),
+  baseRerank: sum(baseDone.map((x) => x.r.tokens.rerank)),
+  routedMs: avg(done.map((x) => x.r.latencyMs)),
+  baseMs: avg(baseDone.map((x) => x.r.latencyMs)),
+};
+const savedPct = cost.baseTokens
+  ? (100 * (cost.baseTokens - cost.routedTokens)) / cost.baseTokens
+  : 0;
+
+const mismatches = done.filter((x) => x.r.route !== x.p.expected);
+const failures = [...routed, ...baseline].filter((x) => x.error);
+const fallbacks = done.filter((x) => x.r.fallback).length;
+
+// ── Salida por consola ────────────────────────────────────────────────────────
+const f0 = (n: number) => n.toFixed(0);
+console.log(
+  `\nAcierto del router: ${accuracy.toFixed(0)}% (${correct}/${selected.length})`,
+);
+if (fallbacks)
+  console.log(`Fallos del clasificador (ruta de reserva): ${fallbacks}`);
+console.log("\nMatriz de confusión (filas = esperada, columnas = elegida)");
+console.log(
+  "".padEnd(15) + ROUTES.map((c) => c.slice(0, 6).padStart(7)).join(""),
+);
+for (const e of ROUTES) {
+  console.log(
+    e.padEnd(15) + ROUTES.map((c) => String(matrix[e][c]).padStart(7)).join(""),
+  );
+}
+console.log(
+  "\nRuta            n  clasif.  reescr.  rerank   gener.   total   latencia",
+);
+for (const s of perRoute) {
+  console.log(
+    `${s.route.padEnd(14)} ${String(s.n).padStart(2)} ${[s.classifier, s.rewrite, s.rerank, s.generation, s.total].map((v) => f0(v).padStart(8)).join("")} ${f0(s.latencyMs).padStart(8)} ms`,
+  );
+}
+console.log(
+  `\nSin router (todo por ${MOST_EXPENSIVE}): ${cost.baseTokens} tokens (${cost.baseRerank} de re-ranking) · ${f0(cost.baseMs)} ms de media`,
+);
+console.log(
+  `Con router: ${cost.routedTokens} tokens · ${f0(cost.routedMs)} ms de media → ahorro ${savedPct.toFixed(0)}% de tokens`,
+);
+if (mismatches.length) {
+  console.log(
+    "\nRutas que no coinciden (mira la razón para afinar el prompt):",
+  );
+  for (const x of mismatches) {
+    console.log(
+      `  ${x.p.id} esperada=${x.p.expected} elegida=${x.r.route}${x.p.boundary ? " [frontera]" : ""}\n    "${x.p.question}"\n    razón: ${x.r.reason}`,
+    );
+  }
+}
+for (const x of failures) console.log(`ERROR ${x.p.id}: ${x.error}`);
+
+// ── Markdown (entregable) ─────────────────────────────────────────────────────
 if (!limit) {
-  // ── Markdown ────────────────────────────────────────────────────────────────
   const md = (s: string) => s.replace(/\|/g, "\\|");
   const lines = [
-    "# Resultados de la evaluación",
+    "# Resultados de la evaluación del router",
     "",
     `Sesión de Langfuse: \`${sessionId}\``,
     "",
-    "## Resumen por modo",
+    "## Acierto del router",
     "",
-    "| Modo | Aciertos | % | Tokens (media) | Latencia (media) |",
-    "|---|---|---|---|---|",
-    ...summary.map(
-      (s) =>
-        `| ${s.mode} | ${s.hits}/${s.n} | ${s.accuracy.toFixed(0)}% | ${s.tokens.toFixed(0)} | ${s.latencyMs.toFixed(0)} ms |`,
+    `**${accuracy.toFixed(0)}%** (${correct}/${selected.length} preguntas con la ruta esperada).`,
+    "",
+    "## Matriz de confusión",
+    "",
+    "Filas: ruta esperada. Columnas: ruta elegida.",
+    "",
+    `| esperada \\ elegida | ${ROUTES.join(" | ")} |`,
+    `|---|${ROUTES.map(() => "---").join("|")}|`,
+    ...ROUTES.map(
+      (e) => `| **${e}** | ${ROUTES.map((c) => matrix[e][c]).join(" | ")} |`,
     ),
+    "",
+    "## Coste por ruta (medias, en tokens)",
+    "",
+    "| Ruta | n | Clasificador | Reescritura | Re-ranking | Generación | Total | Latencia |",
+    "|---|---|---|---|---|---|---|---|",
+    ...perRoute.map(
+      (s) =>
+        `| ${s.route} | ${s.n} | ${f0(s.classifier)} | ${f0(s.rewrite)} | ${f0(s.rerank)} | ${f0(s.generation)} | ${f0(s.total)} | ${f0(s.latencyMs)} ms |`,
+    ),
+    "",
+    "## Coste de no usar router",
+    "",
+    `Pasar las ${selected.length} preguntas por \`${MOST_EXPENSIVE}\` (sin clasificador):`,
+    "",
+    "| | Tokens totales | De ellos, re-ranking | Latencia media |",
+    "|---|---|---|---|",
+    `| Sin router (${MOST_EXPENSIVE}) | ${cost.baseTokens} | ${cost.baseRerank} | ${f0(cost.baseMs)} ms |`,
+    `| Con router | ${cost.routedTokens} | ${sum(done.map((x) => x.r.tokens.rerank))} | ${f0(cost.routedMs)} ms |`,
+    "",
+    `Ahorro de tokens con router: **${savedPct.toFixed(0)}%**.`,
     "",
     "## Detalle",
     "",
-    "| Id | Tipo | Pregunta | Modo | Top-3 | Acierta | Tokens | Latencia |",
-    "|---|---|---|---|---|---|---|---|",
-    ...rows.map(
-      (r) =>
-        `| ${r.id} | ${r.type} | ${md(r.question)} | ${r.mode} | ${r.top3.join(", ")} | ${r.hit ? "✅" : "❌"} | ${r.tokens} | ${r.latencyMs} ms |`,
+    "| Id | Pregunta | Esperada | Elegida | ✓ | Razón |",
+    "|---|---|---|---|---|---|",
+    ...routed.map((x) =>
+      x.r
+        ? `| ${x.p.id}${x.p.boundary ? " (frontera)" : ""} | ${md(x.p.question)} | ${x.p.expected} | ${x.r.route} | ${x.r.route === x.p.expected ? "✅" : "❌"} | ${md(x.r.reason)} |`
+        : `| ${x.p.id} | ${md(x.p.question)} | ${x.p.expected} | - | ❌ | ERROR ${md(x.error ?? "")} |`,
     ),
     "",
   ];
