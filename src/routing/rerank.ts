@@ -1,93 +1,125 @@
-import { llm } from "../llm/llm.js";
-import { record } from "../tracing/tracer.js";
+import "dotenv/config";
+import { MODEL_RERANK } from "../config/config.js";
+import { phase, record } from "../tracing/tracer.js";
 import { Hit } from "../types/common.types.js";
+import { RerankUsage } from "./types.js";
 
-const SCORES_SCHEMA = {
-  name: "relevance_scores",
-  schema: {
-    type: "object",
-    properties: {
-      scores: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            id: { type: "integer" },
-            score: { type: "number" },
-          },
-          required: ["id", "score"],
-          additionalProperties: false,
-        },
-      },
-    },
-    required: ["scores"],
-    additionalProperties: false,
-  },
+type RerankResponse = {
+  results: { index: number; relevance_score: number }[];
+  meta?: { billed_units?: { search_units?: number } };
 };
 
-function formatCandidates(candidates: Hit[]): string {
-  return candidates.map((h, i) => `${i + 1}. ${h.title}: ${h.text}`).join("\n");
+const MAX_RETRIES = 5;
+
+/** POST /rerank con reintentos y espera creciente cuando el servicio limita la frecuencia (429). */
+async function postWithRetry(
+  payload: unknown,
+): Promise<{ res: Response; retries: number }> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${process.env.OPENAI_BASE_URL}/rerank`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.status !== 429 || attempt >= MAX_RETRIES) {
+      return { res, retries: attempt };
+    }
+    await new Promise((r) => setTimeout(r, 1500 * 2 ** attempt));
+  }
 }
 
 /**
- * Re-ranking con el modelo como juez de relevancia: puntúa de 0 a 10 cada candidato
- * (numerados desde 1) y devuelve los topN con más puntuación. El score del Hit pasa a
- * ser la puntuación del juez. Si la respuesta no se puede leer, conserva el orden original.
+ * Re-ranking con el modelo de reranking del curso (MODEL_RERANK, endpoint POST /rerank).
+ * Recibe los candidatos completos y devuelve los topN con más relevancia. El score del Hit
+ * pasa a ser el relevance_score del modelo (0-1). Este modelo no consume tokens de chat:
+ * se factura en "search units". Si la llamada falla, conserva el orden original.
  */
 export async function rerank(
   question: string,
   candidates: Hit[],
   topN: number,
 ): Promise<Hit[]> {
-  if (candidates.length === 0) return [];
-
-  const system = [
-    "You are a relevance judge for the knowledge base of an online sports nutrition store.",
-    "Given a customer question and numbered candidate documents, score each document from 0 (irrelevant) to 10 (contains exactly the information needed to answer).",
-    "Be strict: documents that only mention the topic in passing deserve a low score.",
-    "Return one score for every candidate, using its number as id.",
-  ].join(" ");
-  const user = `Question: ${question}\n\nCandidates:\n${formatCandidates(candidates)}`;
-
-  const { text } = await llm(system, user, {
-    name: "rerank",
-    jsonSchema: SCORES_SCHEMA,
-  });
-
-  const scores = parseScores(text, candidates.length);
-  if (!scores) {
-    record({
-      name: "rerank fallback",
-      output: "unreadable scores, original order kept",
-      startMs: Date.now(),
-      error: "rerank_parse_failure",
-    });
-    return candidates.slice(0, topN);
-  }
-
-  return candidates
-    .map((hit, i) => ({ hit, score: scores.get(i + 1) ?? 0, pos: i }))
-    .sort((a, b) => b.score - a.score || a.pos - b.pos) // empate: gana el orden original
-    .slice(0, topN)
-    .map(({ hit, score }) => ({ ...hit, score }));
+  return (await rerankWithUsage(question, candidates, topN)).hits;
 }
 
-function parseScores(text: string, count: number): Map<number, number> | null {
-  try {
-    const json = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ""));
-    const map = new Map<number, number>();
-    for (const { id, score } of json.scores) {
-      if (
-        Number.isInteger(id) &&
-        id >= 1 &&
-        id <= count &&
-        Number.isFinite(score)
-      ) {
-        map.set(id, Math.min(10, Math.max(0, score)));
-      }
-    }
-    return map.size > 0 ? map : null;
-  } catch {
-    return null;
+/** Igual que rerank, pero devuelve también el uso: search units facturadas y latencia. */
+export function rerankWithUsage(
+  question: string,
+  candidates: Hit[],
+  topN: number,
+): Promise<{ hits: Hit[] } & RerankUsage> {
+  if (candidates.length === 0) {
+    return Promise.resolve({
+      hits: [],
+      searchUnits: 0,
+      latencyMs: 0,
+      retries: 0,
+      failed: false,
+    });
   }
+  const startMs = Date.now();
+  let retries = 0;
+
+  return phase(
+    "rerank",
+    {
+      model: MODEL_RERANK,
+      question,
+      candidates: candidates.map((h) => h.id),
+      topN,
+    },
+    async () => {
+      try {
+        const { res, retries: usedRetries } = await postWithRetry({
+          model: MODEL_RERANK,
+          query: question,
+          documents: candidates.map((h) => `${h.title}\n${h.text}`),
+          top_n: topN,
+        });
+        retries = usedRetries;
+        const body = (await res.json()) as RerankResponse;
+
+        const ranked = body.results
+          .filter((r) => Number.isInteger(r.index) && candidates[r.index])
+          .sort((a, b) => b.relevance_score - a.relevance_score)
+          .slice(0, topN)
+          .map((r) => ({ ...candidates[r.index], score: r.relevance_score }));
+        if (ranked.length === 0) throw new Error("empty results");
+        return {
+          hits: ranked,
+          searchUnits: body.meta?.billed_units?.search_units ?? 0,
+          latencyMs: Date.now() - startMs,
+          retries,
+          failed: false,
+        };
+      } catch (error) {
+        record({
+          name: "rerank fallback",
+          output: "rerank failed, original order kept",
+          startMs: Date.now(),
+          error: `rerank_failure: ${String(error)}`,
+        });
+        return {
+          hits: candidates.slice(0, topN),
+          searchUnits: 0,
+          latencyMs: Date.now() - startMs,
+          retries,
+          failed: true,
+        };
+      }
+    },
+    (r) => ({
+      hits: r.hits.map((h) => ({
+        id: h.id,
+        score: Number(h.score.toFixed(4)),
+      })),
+      searchUnits: r.searchUnits,
+      latencyMs: r.latencyMs,
+      retries: r.retries,
+      failed: r.failed,
+    }),
+  );
 }

@@ -3,7 +3,7 @@ import { llm } from "../llm/llm.js";
 import { pool } from "../search/dense.js";
 import { Classification, classifyQuery } from "../routing/classify-query.js";
 import { strategyFor } from "../routing/strategies.js";
-import { AnswerMode, Route } from "../routing/types.js";
+import { AnswerMode, RerankUsage, Route } from "../routing/types.js";
 import { currentTokens, phase, record, withTrace } from "../tracing/tracer.js";
 import { Hit } from "../types/common.types.js";
 
@@ -68,7 +68,6 @@ function countIndexed(): Promise<number> {
 export type StepTokens = {
   classifier: number;
   rewrite: number;
-  rerank: number;
   generation: number;
   total: number;
 };
@@ -82,6 +81,8 @@ export type Answer = {
   /** Ids de los documentos usados como contexto (vacío si la ruta no busca). */
   ids: string[];
   tokens: StepTokens;
+  /** Uso del modelo de reranking (no da tokens: search units y latencia). */
+  rerank: RerankUsage;
   latencyMs: number;
   sessionId: string;
   traceId: string;
@@ -135,7 +136,7 @@ export async function answerQuestion(
       });
 
       if (strategy.config.search) await countIndexed();
-      const { hits, tokens: steps } = await strategy.run(question);
+      const { hits, tokens: steps, rerank } = await strategy.run(question);
 
       const beforeGeneration = currentTokens();
       const answer = await ANSWERERS[strategy.config.answer](question, hits);
@@ -148,6 +149,7 @@ export async function answerQuestion(
         fallback: classification.fallback,
         ids: hits.map((h) => h.id),
         steps: { classifier: classification.tokens, ...steps, generation },
+        rerank,
       };
     },
   );

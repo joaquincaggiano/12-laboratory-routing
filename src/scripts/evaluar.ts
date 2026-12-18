@@ -90,7 +90,8 @@ const perRoute = ROUTES.map((route) => {
     n: rs.length,
     classifier: avg(rs.map((r) => r.tokens.classifier)),
     rewrite: avg(rs.map((r) => r.tokens.rewrite)),
-    rerank: avg(rs.map((r) => r.tokens.rerank)),
+    rerankUnits: avg(rs.map((r) => r.rerank.searchUnits)),
+    rerankMs: avg(rs.map((r) => r.rerank.latencyMs)),
     generation: avg(rs.map((r) => r.tokens.generation)),
     total: avg(rs.map((r) => r.tokens.total)),
     latencyMs: avg(rs.map((r) => r.latencyMs)),
@@ -102,7 +103,14 @@ const baseDone = baseline.filter((x): x is Row & { r: Answer } => !!x.r);
 const cost = {
   routedTokens: sum(done.map((x) => x.r.tokens.total)),
   baseTokens: sum(baseDone.map((x) => x.r.tokens.total)),
-  baseRerank: sum(baseDone.map((x) => x.r.tokens.rerank)),
+  baseRerankUnits: sum(baseDone.map((x) => x.r.rerank.searchUnits)),
+  baseRerankMs: avg(baseDone.map((x) => x.r.rerank.latencyMs)),
+  baseRerankFailed: baseDone.filter((x) => x.r.rerank.failed).length,
+  baseRerankRetries: sum(baseDone.map((x) => x.r.rerank.retries)),
+  routedRerankFailed: done.filter((x) => x.r.rerank.failed).length,
+  routedRerankRetries: sum(done.map((x) => x.r.rerank.retries)),
+  routedRerankUnits: sum(done.map((x) => x.r.rerank.searchUnits)),
+  routedRerankMs: avg(done.map((x) => x.r.rerank.latencyMs)),
   routedMs: avg(done.map((x) => x.r.latencyMs)),
   baseMs: avg(baseDone.map((x) => x.r.latencyMs)),
 };
@@ -131,18 +139,21 @@ for (const e of ROUTES) {
   );
 }
 console.log(
-  "\nRuta            n  clasif.  reescr.  rerank   gener.   total   latencia",
+  "\nRuta            n  clasif.  reescr.   gener.   total   latencia   re-rank (units · ms)",
 );
 for (const s of perRoute) {
   console.log(
-    `${s.route.padEnd(14)} ${String(s.n).padStart(2)} ${[s.classifier, s.rewrite, s.rerank, s.generation, s.total].map((v) => f0(v).padStart(8)).join("")} ${f0(s.latencyMs).padStart(8)} ms`,
+    `${s.route.padEnd(14)} ${String(s.n).padStart(2)} ${[s.classifier, s.rewrite, s.generation, s.total].map((v) => f0(v).padStart(8)).join("")} ${f0(s.latencyMs).padStart(8)} ms   ${s.rerankUnits.toFixed(1)} · ${f0(s.rerankMs)} ms`,
   );
 }
 console.log(
-  `\nSin router (todo por ${MOST_EXPENSIVE}): ${cost.baseTokens} tokens (${cost.baseRerank} de re-ranking) · ${f0(cost.baseMs)} ms de media`,
+  `\nSin router (todo por ${MOST_EXPENSIVE}): ${cost.baseTokens} tokens + ${cost.baseRerankUnits} search units de re-ranking · ${f0(cost.baseMs)} ms de media (re-ranking: ${f0(cost.baseRerankMs)} ms)`,
 );
 console.log(
-  `Con router: ${cost.routedTokens} tokens · ${f0(cost.routedMs)} ms de media → ahorro ${savedPct.toFixed(0)}% de tokens`,
+  `Con router: ${cost.routedTokens} tokens + ${cost.routedRerankUnits} search units · ${f0(cost.routedMs)} ms de media → ahorro ${savedPct.toFixed(0)}% de tokens`,
+);
+console.log(
+  `Re-ranking fallido (orden original): ${cost.routedRerankFailed} con router, ${cost.baseRerankFailed} sin router · reintentos por 429: ${cost.routedRerankRetries} / ${cost.baseRerankRetries}`,
 );
 if (mismatches.length) {
   console.log(
@@ -178,23 +189,29 @@ if (!limit) {
       (e) => `| **${e}** | ${ROUTES.map((c) => matrix[e][c]).join(" | ")} |`,
     ),
     "",
-    "## Coste por ruta (medias, en tokens)",
+    "## Coste por ruta (medias)",
     "",
-    "| Ruta | n | Clasificador | Reescritura | Re-ranking | Generación | Total | Latencia |",
-    "|---|---|---|---|---|---|---|---|",
+    "Los tokens son de chat (clasificador, reescritura y generación). El modelo de reranking no devuelve tokens: se factura en *search units* y su coste se ve en la latencia.",
+    "",
+    "Re-ranking: search units y latencia medias por pregunta.",
+    "",
+    "| Ruta | n | Clasificador | Reescritura | Generación | Total (tokens) | Latencia | Re-ranking (units) | Re-ranking (ms) |",
+    "|---|---|---|---|---|---|---|---|---|",
     ...perRoute.map(
       (s) =>
-        `| ${s.route} | ${s.n} | ${f0(s.classifier)} | ${f0(s.rewrite)} | ${f0(s.rerank)} | ${f0(s.generation)} | ${f0(s.total)} | ${f0(s.latencyMs)} ms |`,
+        `| ${s.route} | ${s.n} | ${f0(s.classifier)} | ${f0(s.rewrite)} | ${f0(s.generation)} | ${f0(s.total)} | ${f0(s.latencyMs)} ms | ${s.rerankUnits.toFixed(1)} | ${f0(s.rerankMs)} ms |`,
     ),
     "",
     "## Coste de no usar router",
     "",
     `Pasar las ${selected.length} preguntas por \`${MOST_EXPENSIVE}\` (sin clasificador):`,
     "",
-    "| | Tokens totales | De ellos, re-ranking | Latencia media |",
-    "|---|---|---|---|",
-    `| Sin router (${MOST_EXPENSIVE}) | ${cost.baseTokens} | ${cost.baseRerank} | ${f0(cost.baseMs)} ms |`,
-    `| Con router | ${cost.routedTokens} | ${sum(done.map((x) => x.r.tokens.rerank))} | ${f0(cost.routedMs)} ms |`,
+    "| | Tokens totales | Re-ranking (search units) | Re-ranking (ms, media) | Latencia media |",
+    "|---|---|---|---|---|",
+    `| Sin router (${MOST_EXPENSIVE}) | ${cost.baseTokens} | ${cost.baseRerankUnits} | ${f0(cost.baseRerankMs)} | ${f0(cost.baseMs)} ms |`,
+    `| Con router | ${cost.routedTokens} | ${cost.routedRerankUnits} | ${f0(cost.routedRerankMs)} | ${f0(cost.routedMs)} ms |`,
+    "",
+    `Re-ranking fallido (se conservó el orden original): ${cost.routedRerankFailed} con router, ${cost.baseRerankFailed} sin router. Reintentos por límite de frecuencia (429): ${cost.routedRerankRetries} con router, ${cost.baseRerankRetries} sin router. La latencia del re-ranking incluye esas esperas.`,
     "",
     `Ahorro de tokens con router: **${savedPct.toFixed(0)}%**.`,
     "",

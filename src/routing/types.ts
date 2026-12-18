@@ -38,11 +38,22 @@ export type StrategyConfig = {
 };
 
 /** Tokens gastados por los pasos de la ruta (clasificador y generación los mide el pipeline). */
-export type StepTokens = { rewrite: number; rerank: number };
+export type StepTokens = { rewrite: number };
+
+/** Uso del modelo de reranking: no devuelve tokens, se factura en search units. */
+export type RerankUsage = {
+  searchUnits: number;
+  latencyMs: number;
+  /** Intentos reintentados por límite de frecuencia (429). */
+  retries: number;
+  /** true si el re-ranking falló del todo y se conservó el orden original. */
+  failed: boolean;
+};
 
 export type RouteResult = {
   hits: Hit[];
   tokens: StepTokens;
+  rerank: RerankUsage;
 };
 
 /** El contrato del patrón Strategy: cada ruta sabe recuperar su contexto. */

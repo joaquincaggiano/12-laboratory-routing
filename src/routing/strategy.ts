@@ -3,7 +3,7 @@ import { hybridSearch } from "../search/hybrid.js";
 import { rewriteQuery } from "../search/rewrite-query.js";
 import { currentTokens } from "../tracing/tracer.js";
 import { Searcher } from "../types/common.types.js";
-import { rerank } from "./rerank.js";
+import { rerankWithUsage } from "./rerank.js";
 import { RouteResult, RouteStrategy, StrategyConfig } from "./types.js";
 
 /** Ejecuta un paso y devuelve su resultado y los tokens que gastó (los pasos van en serie). */
@@ -23,8 +23,9 @@ export function createStrategy(config: StrategyConfig): RouteStrategy {
   return {
     config,
     async run(question: string): Promise<RouteResult> {
-      const tokens = { rewrite: 0, rerank: 0 };
-      if (!config.search) return { hits: [], tokens };
+      const tokens = { rewrite: 0 };
+      const rerank = { searchUnits: 0, latencyMs: 0, retries: 0, failed: false };
+      if (!config.search) return { hits: [], tokens, rerank };
 
       let query = question;
       if (config.rewrite) {
@@ -35,14 +36,15 @@ export function createStrategy(config: StrategyConfig): RouteStrategy {
       const candidates = await searcher(query, config.candidates);
 
       if (!config.rerank)
-        return { hits: candidates.slice(0, config.topN), tokens };
+        return { hits: candidates.slice(0, config.topN), tokens, rerank };
 
-      // El juez puntúa contra la pregunta original, no contra la reescrita.
-      const [hits, rerankTokens] = await metered(() =>
-        rerank(question, candidates, config.topN),
+      // El modelo puntúa contra la pregunta original, no contra la reescrita.
+      const { hits, ...usage } = await rerankWithUsage(
+        question,
+        candidates,
+        config.topN,
       );
-      tokens.rerank = rerankTokens;
-      return { hits, tokens };
+      return { hits, tokens, rerank: usage };
     },
   };
 }
