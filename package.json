@@ -1,0 +1,42 @@
+{
+  "name": "12-laboratory-routing",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "indexar": "tsx src/scripts/indexar.ts",
+    "typecheck": "tsc --noEmit",
+    "evaluar": "tsx src/scripts/evaluar.ts",
+    "preguntar": "tsx src/scripts/preguntar.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joaquincaggiano/12-laboratory-routing.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/joaquincaggiano/12-laboratory-routing/issues"
+  },
+  "homepage": "https://github.com/joaquincaggiano/12-laboratory-routing#readme",
+  "type": "module",
+  "dependencies": {
+    "@langfuse/otel": "^6.2.0",
+    "@langfuse/tracing": "^6.2.0",
+    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/sdk-trace-node": "^2.12.2",
+    "dotenv": "^18.0.10",
+    "openai": "^7.76.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}
