@@ -137,3 +137,8 @@ export async function phase<T>(
 export async function flushTraces(): Promise<void> {
   await processor.forceFlush();
 }
+
+/** Tokens acumulados hasta ahora en la traza activa (0 si no hay). Sirve para medir pasos por diferencia. */
+export function currentTokens(): number {
+  return storage.getStore()?.tokens ?? 0;
+}
